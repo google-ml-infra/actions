@@ -12,3 +12,4 @@ self-hosted-runner:
     - "test-linux-l4-4gpu"
     - "test-linux-n2-buildkit"
     - "test-linux-n2-16-x2"
+    - "test-linux-l4-1gpu-x2"

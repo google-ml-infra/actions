@@ -1,0 +1,68 @@
+name: Multi-host GPU End-to-End Test
+
+# Runs on the staging 2-host L4 1-GPU pool. Exercises JavaScript actions
+# (checkout + setup-python) across hosts, GPU attachment on each host,
+# Kubernetes API discovery via workflow-jobset-role (jax.distributed.initialize),
+# and a cross-host GPU collective.
+
+on:
+  workflow_dispatch:
+  # A workflow can only be dispatched once it is on main, so a pull request that changes this file runs it too.
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/actions-multi-host-gpu-e2e-test.yaml'
+
+permissions: {}
+
+jobs:
+  multi-host-gpu:
+    runs-on: test-linux-l4-1gpu-x2
+    container: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:infrastructure-public-image-ba4c011a794e@sha256:b2c17f237085d2c4da3934d5b1a3e0c776e032a1e6720050d4fd64b99384e449
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # ratchet:actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Check checkout, Python, and GPU on each host
+        run: |
+          echo "host=$(hostname) index=${JOB_COMPLETION_INDEX:-unset}"
+          test -f .github/workflows/actions-multi-host-gpu-e2e-test.yaml
+          python --version
+          PATH="$PATH:/usr/local/nvidia/bin" nvidia-smi -L
+
+      - name: Install JAX with Kubernetes and CUDA 12 support
+        run: pip install --no-cache-dir "jax[k8s,cuda12]"
+
+      - name: Verify multi-host JAX discovery and GPU collective
+        env:
+          XLA_PYTHON_CLIENT_PREALLOCATE: 'false'
+        run: |
+          python - <<'EOF'
+          import jax
+          import jax.numpy as jnp
+          from jax.experimental import multihost_utils
+
+          jax.distributed.initialize()
+          print(
+              f"process={jax.process_index()}/{jax.process_count()} "
+              f"local={jax.local_devices()} global={jax.devices()}"
+          )
+          assert jax.process_count() == 2, f"expected 2 processes, got {jax.process_count()}"
+          assert jax.device_count() == 2, f"expected 2 global devices, got {jax.device_count()}"
+          assert jax.local_device_count() == 1, f"expected 1 local device, got {jax.local_device_count()}"
+          assert jax.local_devices()[0].platform == "gpu", f"expected gpu, got {jax.local_devices()[0]}"
+
+          local = jnp.array([jax.process_index() + 1], dtype=jnp.int32)
+          gathered = multihost_utils.process_allgather(local, tiled=True)
+          values = [int(v) for v in gathered]
+          print(f"gathered={values}")
+          assert values == [1, 2], f"expected [1, 2], got {values}"
+          EOF
