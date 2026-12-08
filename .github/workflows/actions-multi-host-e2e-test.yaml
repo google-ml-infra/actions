@@ -1,0 +1,100 @@
+name: Multi-host End-to-End Test
+
+# Runs on the staging 2-host pool. Every step runs on both hosts. The first host's
+# output is live; the second host's output is shown in a group when the step ends.
+#
+# Checked by the steps themselves: each host ran every step on its own disk, the hosts
+# can reach each other by name, step outputs come from the first host, and a failing
+# host fails the step quickly.
+# To check by eye in the log: the "Output from host 1" groups, and that the masked
+# values show as ***.
+
+on:
+  workflow_dispatch:
+    inputs:
+      hold_seconds:
+        description: 'Seconds to sleep in the last step, to cancel the run mid-step and check that the pods go away'
+        required: false
+        default: '0'
+  # A workflow can only be dispatched once it is on main, so a pull request that changes this file runs it too.
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/actions-multi-host-e2e-test.yaml'
+
+permissions: {}
+
+jobs:
+  multi-host:
+    runs-on: test-linux-n2-16-x2
+    container: us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:infrastructure-public-image-2c74567ee8e0
+    timeout-minutes: 30
+    steps:
+      - name: Every host runs the step
+        run: |
+          echo "host $(hostname) (index ${JOB_COMPLETION_INDEX:-unset}) ran this step"
+          hostname > /tmp/host-marker
+
+      - name: Each host kept its own files
+        run: test "$(cat /tmp/host-marker)" = "$(hostname)"
+
+      - name: Hosts reach each other by name
+        run: |
+          base="$(hostname)"; base="${base%-*}"   # <jobset>-workers-0
+          jobset="${base%-workers-0}"
+          for i in 0 1; do
+            getent hosts "${base}-${i}.${jobset}"
+          done
+
+      - name: A mask set on any host holds
+        run: |
+          secret="token-$(hostname)"
+          echo "::add-mask::${secret}"
+          echo "this should show as stars: ${secret}"
+
+      - name: Set an output
+        id: who
+        run: echo "host=$(hostname)" >> "$GITHUB_OUTPUT"
+
+      - name: Outputs come from the first host
+        env:
+          WHO: ${{ steps.who.outputs.host }}
+        run: |
+          echo "output was set by: ${WHO}"
+          case "${WHO}" in *-0) ;; *) echo "expected the first host"; exit 1 ;; esac
+          date +%s > /tmp/before-failing-step
+
+      - name: The second host fails
+        id: failing
+        continue-on-error: true
+        run: |
+          if [ "${JOB_COMPLETION_INDEX}" = "1" ]; then
+            echo "host 1 fails on purpose"
+            exit 3
+          fi
+          sleep 300
+
+      - name: One failing host failed the step quickly
+        env:
+          OUTCOME: ${{ steps.failing.outcome }}
+        run: |
+          test "${OUTCOME}" = "failure"
+          if [ -f /tmp/before-failing-step ]; then
+            took=$(( $(date +%s) - $(cat /tmp/before-failing-step) ))
+            echo "the failing step took ${took}s on $(hostname)"
+            test "${took}" -lt 120
+          fi
+          # Until the workflow agent kills the whole process tree of a stopped step, the
+          # first host still has the sleep from the step above.
+          if grep -qsx sleep /proc/[0-9]*/comm; then
+            echo "::warning::$(hostname) still has a process from the stopped step"
+          else
+            echo "nothing left over on $(hostname)"
+          fi
+
+      - name: Hold so the run can be cancelled mid-step
+        if: ${{ inputs.hold_seconds != '' && inputs.hold_seconds != '0' }}
+        env:
+          HOLD_SECONDS: ${{ inputs.hold_seconds }}
+        run: sleep "${HOLD_SECONDS}"
