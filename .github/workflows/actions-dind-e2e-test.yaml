@@ -1,0 +1,61 @@
+name: DinD End-to-End Test
+
+# Runs on the staging DinD pool (requireJobContainer: false, enableDinD: true).
+# Exercises the Kubernetes native dind sidecar, workspace bind mounts between
+# runner and dockerd, docker build, disabled K8s SA token automount, and GKE
+# Workload Identity via the metadata server.
+
+on:
+  workflow_dispatch:
+  # A workflow can only be dispatched once it is on main, so a pull request that changes this file runs it too.
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/actions-dind-e2e-test.yaml'
+
+permissions: {}
+
+jobs:
+  dind-e2e:
+    runs-on: test-linux-dind
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Verify Docker daemon and socket access
+        run: |
+          echo "DOCKER_HOST=${DOCKER_HOST:-unset}"
+          docker info --format 'ServerVersion={{.ServerVersion}} StorageDriver={{.Driver}}'
+
+      - name: Verify workspace bind mount with docker run
+        run: |
+          printf 'from-runner\n' > "${GITHUB_WORKSPACE}/dind-input.txt"
+          docker run --rm -v "${GITHUB_WORKSPACE}:/work" alpine:3.21 sh -c '
+            test "$(cat /work/dind-input.txt)" = "from-runner"
+            printf "from-container\n" > /work/dind-output.txt
+          '
+          test "$(cat "${GITHUB_WORKSPACE}/dind-output.txt")" = "from-container"
+
+      - name: Verify docker build
+        run: |
+          mkdir -p /tmp/dind-build-test
+          cat <<'EOF' > /tmp/dind-build-test/Dockerfile
+          FROM alpine:3.21
+          RUN echo "dind build ok" > /built.txt
+          EOF
+          docker build -t dind-e2e-test:local /tmp/dind-build-test
+          test "$(docker run --rm dind-e2e-test:local cat /built.txt)" = "dind build ok"
+
+      - name: Verify no K8s SA token and working GKE Workload Identity
+        run: |
+          if [ -e /var/run/secrets/kubernetes.io/serviceaccount ]; then
+            echo "Unexpected K8s serviceaccount mount under /var/run/secrets/kubernetes.io/serviceaccount" >&2
+            exit 1
+          fi
+          email="$(curl -sfH 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/email)"
+          echo "Workload Identity GSA: ${email}"
+          test "${email}" = "workload-dind-test-sa@ml-velocity-actions-testing.iam.gserviceaccount.com"
+          curl -sfH 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token | grep -q '"access_token"'
